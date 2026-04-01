@@ -28,11 +28,6 @@
 
 #include <windows.h>
 
-#if defined(_MSC_VER) && !defined(MINHOOK_DISABLE_INTRINSICS)
-    #define ALLOW_INTRINSICS
-    #include <intrin.h>
-#endif
-
 #ifndef ARRAYSIZE
     #define ARRAYSIZE(A) (sizeof(A)/sizeof((A)[0]))
 #endif
@@ -49,6 +44,7 @@
 
 #include "trampoline.h"
 #include "buffer.h"
+#include "nt_backend.h"
 
 // Maximum size of a trampoline function.
 #if defined(_M_X64) || defined(__x86_64__)
@@ -60,14 +56,21 @@
 //-------------------------------------------------------------------------
 static BOOL IsCodePadding(LPBYTE pInst, UINT size)
 {
+    UINT8 buffer[16];
     UINT i;
 
-    if (pInst[0] != 0x00 && pInst[0] != 0x90 && pInst[0] != 0xCC)
+    if (size > sizeof(buffer))
+        return FALSE;
+
+    if (!MhReadMemory(pInst, buffer, size))
+        return FALSE;
+
+    if (buffer[0] != 0x00 && buffer[0] != 0x90 && buffer[0] != 0xCC)
         return FALSE;
 
     for (i = 1; i < size; ++i)
     {
-        if (pInst[i] != pInst[0])
+        if (buffer[i] != buffer[0])
             return FALSE;
     }
     return TRUE;
@@ -110,9 +113,8 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
     UINT8     newPos   = 0;
     ULONG_PTR jmpDest  = 0;     // Destination address of an internal jump.
     BOOL      finished = FALSE; // Is the function completed?
-#if defined(_M_X64) || defined(__x86_64__)
-    UINT8     instBuf[16];
-#endif
+    UINT8     oldInstBuf[16];
+    UINT8     copyBuf[16];
 
     ct->patchAbove = FALSE;
     ct->nIP        = 0;
@@ -125,11 +127,14 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ULONG_PTR pOldInst = (ULONG_PTR)ct->pTarget     + oldPos;
         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
 
-        copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
+        if (!MhReadMemory((LPCVOID)pOldInst, oldInstBuf, sizeof(oldInstBuf)))
+            return FALSE;
+
+        copySize = HDE_DISASM(oldInstBuf, &hs);
         if (hs.flags & F_ERROR)
             return FALSE;
 
-        pCopySrc = (LPVOID)pOldInst;
+        pCopySrc = oldInstBuf;
         if (oldPos >= sizeof(JMP_REL))
         {
             // The trampoline function is long enough.
@@ -151,17 +156,15 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
 
             // Modify the RIP relative address.
             PUINT32 pRelAddr;
+            UINT i;
 
-            // Avoid using memcpy to reduce the footprint.
-#ifndef ALLOW_INTRINSICS
-            memcpy(instBuf, (LPBYTE)pOldInst, copySize);
-#else
-            __movsb(instBuf, (LPBYTE)pOldInst, copySize);
-#endif
-            pCopySrc = instBuf;
+            for (i = 0; i < copySize; ++i)
+                copyBuf[i] = oldInstBuf[i];
+
+            pCopySrc = copyBuf;
 
             // Relative address is stored at (instruction length - immediate value length - 4).
-            pRelAddr = (PUINT32)(instBuf + hs.len - ((hs.flags & 0x3C) >> 2) - 4);
+            pRelAddr = (PUINT32)(copyBuf + hs.len - ((hs.flags & 0x3C) >> 2) - 4);
             *pRelAddr
                 = (UINT32)((pOldInst + hs.len + (INT32)hs.disp.disp32) - (pNewInst + hs.len));
 
@@ -277,12 +280,9 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ct->newIPs[ct->nIP] = newPos;
         ct->nIP++;
 
-        // Avoid using memcpy to reduce the footprint.
-#ifndef ALLOW_INTRINSICS
-        memcpy((LPBYTE)ct->pTrampoline + newPos, pCopySrc, copySize);
-#else
-        __movsb((LPBYTE)ct->pTrampoline + newPos, (LPBYTE)pCopySrc, copySize);
-#endif
+        if (!MhWriteMemory((LPBYTE)ct->pTrampoline + newPos, pCopySrc, copySize))
+            return FALSE;
+
         newPos += copySize;
         oldPos += hs.len;
     } while (!finished);
@@ -313,7 +313,8 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
     jmp.address = (ULONG_PTR)ct->pDetour;
 
     ct->pRelay = (LPBYTE)ct->pTrampoline + newPos;
-    memcpy(ct->pRelay, &jmp, sizeof(jmp));
+    if (!MhWriteMemory(ct->pRelay, &jmp, sizeof(jmp)))
+        return FALSE;
 #endif
 
     return TRUE;

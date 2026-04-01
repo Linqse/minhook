@@ -1,44 +1,99 @@
-#OS junk files
+# OS files
 [Tt]humbs.db
-*.DS_Store
+.DS_Store
 
-#Visual Studio files
-*.[Oo]bj
+# Local editor/tooling state
+.vs/
+.vscode/
+.idea/
+.codex
+.codex/
+
+# Visual Studio user files
 *.user
-*.aps
-*.pch
+*.suo
+*.ncb
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
 *.vspscc
 *.vssscc
+ipch/
+
+# Generated intermediate and binary files
+*.obj
+*.o
+*.pch
+*.ilk
+*.idb
+*.iobj
+*.ipdb
+*.pdb
+*.exp
+*.dll
+*.exe
+*.lib
+*.a
+*.res
+*.log
+*.tmp
+*.cache
+*.bak
+*.sbr
+*.aps
+*.tlog
+*.lastbuildstate
+*.unsuccessfulbuild
 *_i.c
 *_p.c
-*.ncb
-*.suo
 *.tlb
 *.tlh
-*.bak
-*.[Cc]ache
-*.ilk
-*.log
-*.sbr
-*.sdf
-*.opensdf
-*.unsuccessfulbuild
-ipch/
+
+# Common local build output directories
+bin/
 obj/
-[Ll]ib
-[Bb]in
-[Dd]ebug*/
-[Rr]elease*/
-Ankh.NoLoad
-*.VC.db
-.vs/
+out/
+x64/
+x86/
+Win32/
+Debug/
+Debug*/
+Release/
+Release*/
+RelWithDebInfo/
+MinSizeRel/
 
-#GCC files
-*.o
-*.d
-*.res
-*.dll
-*.a
+# In-source CMake/Ninja outputs
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/install_manifest.txt
+/compile_commands.json
+/build.ninja
+/.ninja_deps
+/.ninja_log
+/minhook-config.cmake
+/minhook-config-version.cmake
 
-#Visual Studio Code files
-.vscode/
+# Ignore generated build trees but keep checked-in project files under build/
+/build/*/
+!/build/MinGW/
+!/build/VC9/
+!/build/VC10/
+!/build/VC11/
+!/build/VC12/
+!/build/VC14/
+!/build/VC15/
+!/build/VC16/
+!/build/VC17/
+
+# Ignore transient outputs inside tracked build script directories
+/build/**/Debug/
+/build/**/Debug*/
+/build/**/Release/
+/build/**/Release*/
+/build/**/x64/
+/build/**/x86/
+/build/**/*.tlog/
+/build/**/*.lastbuildstate

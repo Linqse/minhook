@@ -41,9 +41,21 @@ set(MINHOOK_VERSION ${MINHOOK_MAJOR_VERSION}.${MINHOOK_MINOR_VERSION}.${MINHOOK_
 
 option(BUILD_SHARED_LIBS "build shared version" OFF)
 
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "This MinHook branch requires native x64 Windows.")
+endif()
+
+if(NOT MSVC)
+  message(FATAL_ERROR "This MinHook branch currently requires MSVC x64 for bootstrap assembly support.")
+endif()
+
+enable_language(ASM_MASM)
+
 set(SOURCES_MINHOOK 
   "src/buffer.c"
   "src/hook.c"
+  "src/nt_backend.c"
+  "src/nt_bootstrap_x64.asm"
   "src/trampoline.c"
 )
 

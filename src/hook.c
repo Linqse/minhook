@@ -27,11 +27,11 @@
  */
 
 #include <windows.h>
-#include <tlhelp32.h>
 #include <limits.h>
 
 #include "../include/MinHook.h"
 #include "buffer.h"
+#include "nt_backend.h"
 #include "trampoline.h"
 
 #ifndef ARRAYSIZE
@@ -89,8 +89,8 @@ typedef struct _FROZEN_THREADS
 // Spin lock flag for EnterSpinLock()/LeaveSpinLock().
 static volatile LONG g_isLocked = FALSE;
 
-// Private heap handle. If not NULL, this library is initialized.
-static HANDLE g_hHeap = NULL;
+// Initialization state.
+static BOOL g_isInitialized = FALSE;
 
 // Hook entries.
 static struct
@@ -99,6 +99,66 @@ static struct
     UINT        capacity;   // Size of allocated data heap, items
     UINT        size;       // Actual number of data items
 } g_hooks;
+
+//-------------------------------------------------------------------------
+static LPVOID AllocPlainBuffer(SIZE_T size)
+{
+    LPVOID pBuffer = NULL;
+    SIZE_T regionSize = size;
+
+    if (!NT_SUCCESS(MhNtAllocateVirtualMemory(
+        MH_CURRENT_PROCESS,
+        &pBuffer,
+        0,
+        &regionSize,
+        MEM_COMMIT | MEM_RESERVE,
+        PAGE_READWRITE)))
+    {
+        return NULL;
+    }
+
+    return pBuffer;
+}
+
+//-------------------------------------------------------------------------
+static VOID FreePlainBuffer(LPVOID pBuffer)
+{
+    if (pBuffer != NULL)
+    {
+        SIZE_T regionSize = 0;
+        MhNtFreeVirtualMemory(MH_CURRENT_PROCESS, &pBuffer, &regionSize, MEM_RELEASE);
+    }
+}
+
+//-------------------------------------------------------------------------
+static LPVOID ResizePlainBuffer(LPVOID pOldBuffer, SIZE_T oldSize, SIZE_T newSize)
+{
+    LPVOID pNewBuffer;
+    SIZE_T copySize;
+
+    if (newSize == 0)
+    {
+        FreePlainBuffer(pOldBuffer);
+        return NULL;
+    }
+
+    pNewBuffer = AllocPlainBuffer(newSize);
+    if (pNewBuffer == NULL)
+        return NULL;
+
+    copySize = oldSize < newSize ? oldSize : newSize;
+    if (pOldBuffer != NULL && copySize != 0)
+    {
+        if (!MhReadMemory(pOldBuffer, pNewBuffer, copySize))
+        {
+            FreePlainBuffer(pNewBuffer);
+            return NULL;
+        }
+    }
+
+    FreePlainBuffer(pOldBuffer);
+    return pNewBuffer;
+}
 
 //-------------------------------------------------------------------------
 // Returns INVALID_HOOK_POS if not found.
@@ -120,15 +180,16 @@ static PHOOK_ENTRY AddHookEntry()
     if (g_hooks.pItems == NULL)
     {
         g_hooks.capacity = INITIAL_HOOK_CAPACITY;
-        g_hooks.pItems = (PHOOK_ENTRY)HeapAlloc(
-            g_hHeap, 0, g_hooks.capacity * sizeof(HOOK_ENTRY));
+        g_hooks.pItems = (PHOOK_ENTRY)AllocPlainBuffer(g_hooks.capacity * sizeof(HOOK_ENTRY));
         if (g_hooks.pItems == NULL)
             return NULL;
     }
     else if (g_hooks.size >= g_hooks.capacity)
     {
-        PHOOK_ENTRY p = (PHOOK_ENTRY)HeapReAlloc(
-            g_hHeap, 0, g_hooks.pItems, (g_hooks.capacity * 2) * sizeof(HOOK_ENTRY));
+        PHOOK_ENTRY p = (PHOOK_ENTRY)ResizePlainBuffer(
+            g_hooks.pItems,
+            g_hooks.capacity * sizeof(HOOK_ENTRY),
+            (g_hooks.capacity * 2) * sizeof(HOOK_ENTRY));
         if (p == NULL)
             return NULL;
 
@@ -146,17 +207,6 @@ static VOID DeleteHookEntry(UINT pos)
         g_hooks.pItems[pos] = g_hooks.pItems[g_hooks.size - 1];
 
     g_hooks.size--;
-
-    if (g_hooks.capacity / 2 >= INITIAL_HOOK_CAPACITY && g_hooks.capacity / 2 >= g_hooks.size)
-    {
-        PHOOK_ENTRY p = (PHOOK_ENTRY)HeapReAlloc(
-            g_hHeap, 0, g_hooks.pItems, (g_hooks.capacity / 2) * sizeof(HOOK_ENTRY));
-        if (p == NULL)
-            return;
-
-        g_hooks.capacity /= 2;
-        g_hooks.pItems = p;
-    }
 }
 
 //-------------------------------------------------------------------------
@@ -210,7 +260,7 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
     UINT count;
 
     c.ContextFlags = CONTEXT_CONTROL;
-    if (!GetThreadContext(hThread, &c))
+    if (!NT_SUCCESS(MhNtGetContextThread(hThread, &c)))
         return;
 
     if (pos == ALL_HOOKS_POS)
@@ -254,7 +304,7 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
         if (ip != 0)
         {
             *pIP = ip;
-            SetThreadContext(hThread, &c);
+            MhNtSetContextThread(hThread, &c);
         }
     }
 }
@@ -263,62 +313,108 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 {
     BOOL succeeded = FALSE;
+    DWORD processId = MhNtCurrentProcessId();
+    DWORD currentThreadId = MhNtCurrentThreadId();
+    ULONG querySize = 0x10000;
+    LPVOID pInfo = NULL;
 
-    HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (hSnapshot != INVALID_HANDLE_VALUE)
+    while (!succeeded)
     {
-        THREADENTRY32 te;
-        te.dwSize = sizeof(THREADENTRY32);
-        if (Thread32First(hSnapshot, &te))
+        ULONG returnLength = 0;
+        NTSTATUS status;
+
+        pInfo = AllocPlainBuffer(querySize);
+        if (pInfo == NULL)
+            break;
+
+        status = MhNtQuerySystemInformation(
+            SystemProcessInformation,
+            pInfo,
+            querySize,
+            &returnLength);
+        if (status == MH_STATUS_INFO_LENGTH_MISMATCH)
         {
-            succeeded = TRUE;
-            do
+            FreePlainBuffer(pInfo);
+            pInfo = NULL;
+            querySize = returnLength != 0 ? returnLength + 0x1000 : querySize * 2;
+            continue;
+        }
+
+        if (!NT_SUCCESS(status))
+            break;
+
+        succeeded = TRUE;
+    }
+
+    if (succeeded)
+    {
+        PSYSTEM_PROCESS_INFORMATION pProcess =
+            (PSYSTEM_PROCESS_INFORMATION)pInfo;
+
+        while (TRUE)
+        {
+            if (HandleToULong(pProcess->UniqueProcessId) == processId)
             {
-                if (te.dwSize >= (FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD))
-                    && te.th32OwnerProcessID == GetCurrentProcessId()
-                    && te.th32ThreadID != GetCurrentThreadId())
+                PSYSTEM_THREAD_INFORMATION pThread =
+                    (PSYSTEM_THREAD_INFORMATION)(pProcess + 1);
+                ULONG i;
+
+                for (i = 0; i < pProcess->NumberOfThreads; ++i)
                 {
-                    if (pThreads->pItems == NULL)
+                    DWORD threadId = HandleToULong(pThread[i].ClientId.UniqueThread);
+
+                    if (threadId != currentThreadId)
                     {
-                        pThreads->capacity = INITIAL_THREAD_CAPACITY;
-                        pThreads->pItems
-                            = (LPDWORD)HeapAlloc(g_hHeap, 0, pThreads->capacity * sizeof(DWORD));
                         if (pThreads->pItems == NULL)
                         {
-                            succeeded = FALSE;
-                            break;
+                            pThreads->capacity = INITIAL_THREAD_CAPACITY;
+                            pThreads->pItems = (LPDWORD)AllocPlainBuffer(
+                                pThreads->capacity * sizeof(DWORD));
+                            if (pThreads->pItems == NULL)
+                            {
+                                succeeded = FALSE;
+                                break;
+                            }
                         }
-                    }
-                    else if (pThreads->size >= pThreads->capacity)
-                    {
-                        LPDWORD p;
-                        pThreads->capacity *= 2;
-                        p = (LPDWORD)HeapReAlloc(
-                            g_hHeap, 0, pThreads->pItems, pThreads->capacity * sizeof(DWORD));
-                        if (p == NULL)
+                        else if (pThreads->size >= pThreads->capacity)
                         {
-                            succeeded = FALSE;
-                            break;
+                            LPDWORD p;
+                            p = (LPDWORD)ResizePlainBuffer(
+                                pThreads->pItems,
+                                pThreads->capacity * sizeof(DWORD),
+                                (pThreads->capacity * 2) * sizeof(DWORD));
+                            if (p == NULL)
+                            {
+                                succeeded = FALSE;
+                                break;
+                            }
+
+                            pThreads->capacity *= 2;
+                            pThreads->pItems = p;
                         }
 
-                        pThreads->pItems = p;
+                        pThreads->pItems[pThreads->size++] = threadId;
                     }
-                    pThreads->pItems[pThreads->size++] = te.th32ThreadID;
                 }
 
-                te.dwSize = sizeof(THREADENTRY32);
-            } while (Thread32Next(hSnapshot, &te));
-
-            if (succeeded && GetLastError() != ERROR_NO_MORE_FILES)
-                succeeded = FALSE;
-
-            if (!succeeded && pThreads->pItems != NULL)
-            {
-                HeapFree(g_hHeap, 0, pThreads->pItems);
-                pThreads->pItems = NULL;
+                break;
             }
+
+            if (pProcess->NextEntryOffset == 0)
+                break;
+
+            pProcess = (PSYSTEM_PROCESS_INFORMATION)((LPBYTE)pProcess + pProcess->NextEntryOffset);
         }
-        CloseHandle(hSnapshot);
+    }
+
+    FreePlainBuffer(pInfo);
+
+    if (!succeeded)
+    {
+        FreePlainBuffer(pThreads->pItems);
+        pThreads->pItems = NULL;
+        pThreads->capacity = 0;
+        pThreads->size = 0;
     }
 
     return succeeded;
@@ -341,17 +437,27 @@ static MH_STATUS Freeze(PFROZEN_THREADS pThreads, UINT pos, UINT action)
         UINT i;
         for (i = 0; i < pThreads->size; ++i)
         {
-            HANDLE hThread = OpenThread(THREAD_ACCESS, FALSE, pThreads->pItems[i]);
+            HANDLE hThread = NULL;
             BOOL suspended = FALSE;
-            if (hThread != NULL)
+            CLIENT_ID clientId;
+            OBJECT_ATTRIBUTES objectAttributes;
+
+            clientId.UniqueProcess = NULL;
+            clientId.UniqueThread = ULongToHandle(pThreads->pItems[i]);
+            InitializeObjectAttributes(&objectAttributes, NULL, 0, NULL, NULL);
+
+            if (NT_SUCCESS(MhNtOpenThread(
+                &hThread,
+                THREAD_ACCESS,
+                &objectAttributes,
+                &clientId)))
             {
-                DWORD result = SuspendThread(hThread);
-                if (result != 0xFFFFFFFF)
+                if (NT_SUCCESS(MhNtSuspendThread(hThread, NULL)))
                 {
                     suspended = TRUE;
                     ProcessThreadIPs(hThread, pos, action);
                 }
-                CloseHandle(hThread);
+                MhNtClose(hThread);
             }
 
             if (!suspended)
@@ -376,16 +482,27 @@ static VOID Unfreeze(PFROZEN_THREADS pThreads)
             DWORD threadId = pThreads->pItems[i];
             if (threadId != 0)
             {
-                HANDLE hThread = OpenThread(THREAD_ACCESS, FALSE, threadId);
-                if (hThread != NULL)
+                HANDLE hThread = NULL;
+                CLIENT_ID clientId;
+                OBJECT_ATTRIBUTES objectAttributes;
+
+                clientId.UniqueProcess = NULL;
+                clientId.UniqueThread = ULongToHandle(threadId);
+                InitializeObjectAttributes(&objectAttributes, NULL, 0, NULL, NULL);
+
+                if (NT_SUCCESS(MhNtOpenThread(
+                    &hThread,
+                    THREAD_ACCESS,
+                    &objectAttributes,
+                    &clientId)))
                 {
-                    ResumeThread(hThread);
-                    CloseHandle(hThread);
+                    MhNtResumeThread(hThread, NULL);
+                    MhNtClose(hThread);
                 }
             }
         }
 
-        HeapFree(g_hHeap, 0, pThreads->pItems);
+        FreePlainBuffer(pThreads->pItems);
     }
 }
 
@@ -396,6 +513,8 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
     DWORD  oldProtect;
     SIZE_T patchSize    = sizeof(JMP_REL);
     LPBYTE pPatchTarget = (LPBYTE)pHook->pTarget;
+    PVOID  pProtectBase;
+    SIZE_T protectSize;
 
     if (pHook->patchAbove)
     {
@@ -403,34 +522,107 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
         patchSize    += sizeof(JMP_REL_SHORT);
     }
 
-    if (!VirtualProtect(pPatchTarget, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+    pProtectBase = pPatchTarget;
+    protectSize = patchSize;
+    if (!NT_SUCCESS(MhNtProtectVirtualMemory(
+        MH_CURRENT_PROCESS,
+        &pProtectBase,
+        &protectSize,
+        PAGE_EXECUTE_READWRITE,
+        &oldProtect)))
+    {
         return MH_ERROR_MEMORY_PROTECT;
+    }
 
     if (enable)
     {
-        PJMP_REL pJmp = (PJMP_REL)pPatchTarget;
-        pJmp->opcode = 0xE9;
-        pJmp->operand = (INT32)((LPBYTE)pHook->pDetour - (pPatchTarget + sizeof(JMP_REL)));
+        JMP_REL jmpInstruction;
+
+        jmpInstruction.opcode = 0xE9;
+        jmpInstruction.operand = (INT32)((LPBYTE)pHook->pDetour - (pPatchTarget + sizeof(JMP_REL)));
+
+        if (!MhWriteMemory(pPatchTarget, &jmpInstruction, sizeof(jmpInstruction)))
+        {
+            pProtectBase = pPatchTarget;
+            protectSize = patchSize;
+            MhNtProtectVirtualMemory(
+                MH_CURRENT_PROCESS,
+                &pProtectBase,
+                &protectSize,
+                oldProtect,
+                &oldProtect);
+            return MH_ERROR_MEMORY_PROTECT;
+        }
 
         if (pHook->patchAbove)
         {
-            PJMP_REL_SHORT pShortJmp = (PJMP_REL_SHORT)pHook->pTarget;
-            pShortJmp->opcode = 0xEB;
-            pShortJmp->operand = (INT8)(0 - (sizeof(JMP_REL_SHORT) + sizeof(JMP_REL)));
+            JMP_REL_SHORT shortJmpInstruction;
+
+            shortJmpInstruction.opcode = 0xEB;
+            shortJmpInstruction.operand = (INT8)(0 - (sizeof(JMP_REL_SHORT) + sizeof(JMP_REL)));
+
+            if (!MhWriteMemory(pHook->pTarget, &shortJmpInstruction, sizeof(shortJmpInstruction)))
+            {
+                pProtectBase = pPatchTarget;
+                protectSize = patchSize;
+                MhNtProtectVirtualMemory(
+                    MH_CURRENT_PROCESS,
+                    &pProtectBase,
+                    &protectSize,
+                    oldProtect,
+                    &oldProtect);
+                return MH_ERROR_MEMORY_PROTECT;
+            }
         }
     }
     else
     {
         if (pHook->patchAbove)
-            memcpy(pPatchTarget, pHook->backup, sizeof(JMP_REL) + sizeof(JMP_REL_SHORT));
+        {
+            if (!MhWriteMemory(
+                pPatchTarget,
+                pHook->backup,
+                sizeof(JMP_REL) + sizeof(JMP_REL_SHORT)))
+            {
+                pProtectBase = pPatchTarget;
+                protectSize = patchSize;
+                MhNtProtectVirtualMemory(
+                    MH_CURRENT_PROCESS,
+                    &pProtectBase,
+                    &protectSize,
+                    oldProtect,
+                    &oldProtect);
+                return MH_ERROR_MEMORY_PROTECT;
+            }
+        }
         else
-            memcpy(pPatchTarget, pHook->backup, sizeof(JMP_REL));
+        {
+            if (!MhWriteMemory(pPatchTarget, pHook->backup, sizeof(JMP_REL)))
+            {
+                pProtectBase = pPatchTarget;
+                protectSize = patchSize;
+                MhNtProtectVirtualMemory(
+                    MH_CURRENT_PROCESS,
+                    &pProtectBase,
+                    &protectSize,
+                    oldProtect,
+                    &oldProtect);
+                return MH_ERROR_MEMORY_PROTECT;
+            }
+        }
     }
 
-    VirtualProtect(pPatchTarget, patchSize, oldProtect, &oldProtect);
+    pProtectBase = pPatchTarget;
+    protectSize = patchSize;
+    MhNtProtectVirtualMemory(
+        MH_CURRENT_PROCESS,
+        &pProtectBase,
+        &protectSize,
+        oldProtect,
+        &oldProtect);
 
     // Just-in-case measure.
-    FlushInstructionCache(GetCurrentProcess(), pPatchTarget, patchSize);
+    MhNtFlushInstructionCache(MH_CURRENT_PROCESS, pPatchTarget, patchSize);
 
     pHook->isEnabled   = enable;
     pHook->queueEnable = enable;
@@ -489,9 +681,22 @@ static VOID EnterSpinLock(VOID)
 
         // Prevent the loop from being too busy.
         if (spinCount < 32)
-            Sleep(0);
+        {
+            YieldProcessor();
+        }
         else
-            Sleep(1);
+        {
+            if (MhNtIsBackendReady())
+            {
+                LARGE_INTEGER delay;
+                delay.QuadPart = -10000;
+                MhNtDelayExecution(FALSE, &delay);
+            }
+            else
+            {
+                YieldProcessor();
+            }
+        }
 
         spinCount++;
     }
@@ -513,13 +718,20 @@ MH_STATUS WINAPI MH_Initialize(VOID)
 
     EnterSpinLock();
 
-    if (g_hHeap == NULL)
+    if (!g_isInitialized)
     {
-        g_hHeap = HeapCreate(0, 0, 0);
-        if (g_hHeap != NULL)
+        if (MhNtInitializeBackend())
         {
             // Initialize the internal function buffer.
-            InitializeBuffer();
+            if (InitializeBuffer())
+            {
+                g_isInitialized = TRUE;
+            }
+            else
+            {
+                MhNtUninitializeBackend();
+                status = MH_ERROR_MEMORY_ALLOC;
+            }
         }
         else
         {
@@ -543,22 +755,19 @@ MH_STATUS WINAPI MH_Uninitialize(VOID)
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         status = EnableAllHooksLL(FALSE);
         if (status == MH_OK)
         {
             // Free the internal function buffer.
 
-            // HeapFree is actually not required, but some tools detect a false
-            // memory leak without HeapFree.
-
             UninitializeBuffer();
 
-            HeapFree(g_hHeap, 0, g_hooks.pItems);
-            HeapDestroy(g_hHeap);
+            FreePlainBuffer(g_hooks.pItems);
+            MhNtUninitializeBackend();
 
-            g_hHeap = NULL;
+            g_isInitialized = FALSE;
 
             g_hooks.pItems   = NULL;
             g_hooks.capacity = 0;
@@ -582,7 +791,7 @@ MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOrigina
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         if (IsExecutableAddress(pTarget) && IsExecutableAddress(pDetour))
         {
@@ -613,24 +822,30 @@ MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOrigina
                             pHook->isEnabled   = FALSE;
                             pHook->queueEnable = FALSE;
                             pHook->nIP         = ct.nIP;
-                            memcpy(pHook->oldIPs, ct.oldIPs, ARRAYSIZE(ct.oldIPs));
-                            memcpy(pHook->newIPs, ct.newIPs, ARRAYSIZE(ct.newIPs));
+                            if (!MhWriteMemory(pHook->oldIPs, ct.oldIPs, ARRAYSIZE(ct.oldIPs))
+                                || !MhWriteMemory(pHook->newIPs, ct.newIPs, ARRAYSIZE(ct.newIPs)))
+                            {
+                                status = MH_UNKNOWN;
+                            }
 
                             // Back up the target function.
-
-                            if (ct.patchAbove)
+                            if (status == MH_OK && ct.patchAbove)
                             {
-                                memcpy(
-                                    pHook->backup,
+                                if (!MhReadMemory(
                                     (LPBYTE)pTarget - sizeof(JMP_REL),
-                                    sizeof(JMP_REL) + sizeof(JMP_REL_SHORT));
+                                    pHook->backup,
+                                    sizeof(JMP_REL) + sizeof(JMP_REL_SHORT)))
+                                {
+                                    status = MH_ERROR_MEMORY_PROTECT;
+                                }
                             }
-                            else
+                            else if (status == MH_OK)
                             {
-                                memcpy(pHook->backup, pTarget, sizeof(JMP_REL));
+                                if (!MhReadMemory(pTarget, pHook->backup, sizeof(JMP_REL)))
+                                    status = MH_ERROR_MEMORY_PROTECT;
                             }
 
-                            if (ppOriginal != NULL)
+                            if (status == MH_OK && ppOriginal != NULL)
                                 *ppOriginal = pHook->pTrampoline;
                         }
                         else
@@ -680,7 +895,7 @@ MH_STATUS WINAPI MH_RemoveHook(LPVOID pTarget)
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         UINT pos = FindHookEntry(pTarget);
         if (pos != INVALID_HOOK_POS)
@@ -725,7 +940,7 @@ static MH_STATUS EnableHook(LPVOID pTarget, BOOL enable)
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         if (pTarget == MH_ALL_HOOKS)
         {
@@ -787,7 +1002,7 @@ static MH_STATUS QueueHook(LPVOID pTarget, BOOL queueEnable)
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         if (pTarget == MH_ALL_HOOKS)
         {
@@ -838,7 +1053,7 @@ MH_STATUS WINAPI MH_ApplyQueued(VOID)
 
     EnterSpinLock();
 
-    if (g_hHeap != NULL)
+    if (g_isInitialized)
     {
         for (i = 0; i < g_hooks.size; ++i)
         {
@@ -885,14 +1100,14 @@ MH_STATUS WINAPI MH_CreateHookApiEx(
     LPCWSTR pszModule, LPCSTR pszProcName, LPVOID pDetour,
     LPVOID *ppOriginal, LPVOID *ppTarget)
 {
-    HMODULE hModule;
-    LPVOID  pTarget;
+    LPVOID pModule;
+    LPVOID pTarget;
 
-    hModule = GetModuleHandleW(pszModule);
-    if (hModule == NULL)
+    pModule = MhNtFindModuleBase(pszModule);
+    if (pModule == NULL)
         return MH_ERROR_MODULE_NOT_FOUND;
 
-    pTarget = (LPVOID)GetProcAddress(hModule, pszProcName);
+    pTarget = MhNtFindExportByName(pModule, pszProcName);
     if (pTarget == NULL)
         return MH_ERROR_FUNCTION_NOT_FOUND;
 

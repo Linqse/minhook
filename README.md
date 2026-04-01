@@ -1,94 +1,82 @@
-# MinHook
+# MinHook Syscall Fork
 
-[![License](https://img.shields.io/badge/License-BSD%202--Clause-orange.svg)](https://opensource.org/licenses/BSD-2-Clause)
+Форк оригинального [MinHook](https://github.com/TsudaKageyu/minhook), переделанный под `native x64 Windows` и backend на `Native API/syscall`.
 
-The Minimalistic x86/x64 API Hooking Library for Windows
+Проект сохраняет знакомый публичный API MinHook (`MH_Initialize`, `MH_CreateHook`, `MH_EnableHook` и т.д.), но внутренняя реализация заметно отличается от upstream:
 
-https://www.codeproject.com/articles/MinHook-The-Minimalistic-x-x-API-Hooking-Libra
+- библиотека работает только на `x64`;
+- backend инициализируется через собственный `ntdll`-маршрут;
+- часть критичных операций уходит с Win32 API на `Nt*` вызовы;
+- для базового bootstrap используются прямые `syscall`-обертки в `src/nt_bootstrap_x64.asm`.
 
-### Version history
+## Что изменено относительно MinHook
 
-- **v1.3.4 - 28 Mar 2025**
-  * Improved error handling for enumerating and suspending threads.
-  * Visual Studio 2022 support.
-  * CMake support.
-  * Fixed compilation with Clang.
-  * Fixed compilation as C++ code.
+- Добавлен `nt_backend`, который поднимает clean-view `ntdll` и резолвит нужные `Nt*` экспорты из него.
+- Операции памяти, работы с потоками и контекстом переведены на Native API слой (`NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `NtWriteVirtualMemory`, `NtSuspendThread`, `NtGetContextThread` и другие).
+- Bootstrap для `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection` и `NtClose` выполнен через прямой `syscall`.
+- Ветка явно ограничена `native x64` окружением и не предназначена для `x86`.
 
-- **v1.3.3 - 8 Jan 2017**
-  * Added a helper function ```MH_CreateHookApiEx```. (Thanks to asm256)
-  * Support Visual Studio 2017 RC.
+## Ограничения
 
-- **v1.3.2.1 - 9 Nov 2015**  (Nuget package only)
-  * Fixed an insufficient support for Visual Studio 2015.
+- Поддерживается только `native x64 Windows`.
+- CMake-сборка в текущем виде требует `MSVC` и `MASM`.
+- В коде есть жесткая проверка версии системы в `src/nt_backend.h`: `10.0.26200`.
+- Если backend не может подтвердить совместимость ОС или инициализировать clean `ntdll`, `MH_Initialize()` завершится ошибкой.
 
-- **v1.3.2 - 1 Nov 2015**
-  * Support Visual Studio 2015.
-  * Support MinGW.
+Это не универсальная drop-in замена для всех версий Windows, а специализированный форк под конкретный syscall/native сценарий.
 
-- **v1.3.2-beta3 - 21 Jul 2015**  (Nuget package only)
-  * Support MinGW. (Experimental)
+## Структура репозитория
 
-- **v1.3.2-beta2 - 18 May 2015**
-  * Fixed some subtle bugs. (Thanks to RaMMicHaeL)
-  * Added a helper function ```MH_StatusToString```. (Thanks to Jan Klass)
+- `include/MinHook.h` — публичный API.
+- `src/hook.c` — основная логика hook/unhook.
+- `src/nt_backend.c` / `src/nt_backend.h` — syscall/native backend.
+- `src/nt_bootstrap_x64.asm` — минимальный bootstrap на прямых `syscall`.
+- `src/trampoline.c` — построение trampoline.
+- `build/VC*` и `build/MinGW` — сохраненные project files и build-скрипты.
+- `CMakeLists.txt` — актуальная CMake-конфигурация для этой ветки.
 
-- **v1.3.2-beta - 12 May 2015**
-  * Fixed a possible thread deadlock in x64 mode. (Thanks to Aleh Kazakevich)
-  * Reduced the footprint a little more.
-  * Support Visual Studio 2015 RC. (Experimental)
+## Сборка
 
-- **v1.3.1.1 - 7 Apr 2015**  (Nuget package only)
-  * Support for WDK8.0 and 8.1.
+Рекомендуемый вариант: отдельная out-of-tree сборка.
 
-- **v1.3.1 - 19 Mar 2015**
-  * No major changes from v1.3.1-beta.
+```powershell
+cmake -S . -B build/local -A x64
+cmake --build build/local --config Release
+```
 
-- **v1.3.1-beta - 11 Mar 2015**
-  * Added a helper function ```MH_CreateHookApi```. (Thanks to uniskz).
-  * Fixed a false memory leak reported by some tools.
-  * Fixed a degradated compatibility issue.
+Что важно:
 
-- **v1.3 - 13 Sep 2014**
-  * No major changes from v1.3-beta3.
+- собирать нужно на `x64 Windows`;
+- для CMake-конфигурации нужен `MSVC`, потому что используется `ASM_MASM`;
+- каталоги локальной сборки вроде `build/local`, `build/codex-x64` и другие сгенерированные output-директории должны оставаться вне git.
 
-- **v1.3-beta3 - 31 Jul 2014**
-  * Fixed some small bugs.
-  * Improved the memory management.
+## Использование
 
-- **v1.3-beta2 - 21 Jul 2014**
-  * Changed the parameters to Windows-friendly types. (void* to LPVOID)
-  * Fixed some small bugs.
-  * Reorganized the source files.
-  * Reduced the footprint a little more.
+Снаружи библиотека остается максимально близкой к обычному MinHook:
 
-- **v1.3-beta - 17 Jul 2014**
-  * Rewrote in plain C to reduce the footprint and memory usage. (suggested by Andrey Unis)
-  * Simplified the overall code base to make it more readable and maintainable.
-  * Changed the license from 3-clause to 2-clause BSD License.
+```c
+#include <windows.h>
+#include "MinHook.h"
 
-- **v1.2 - 28 Sep 2013**
-  * Removed boost dependency ([jarredholman](https://github.com/jarredholman/minhook)).
-  * Fixed a small bug in the GetRelativeBranchDestination function ([pillbug99](http://www.codeproject.com/Messages/4058892/Small-Bug-Found.aspx)).
-  * Added the ```MH_RemoveHook``` function, which removes a hook created with the ```MH_CreateHook``` function.
-  * Added the following functions to enable or disable multiple hooks in one go: ```MH_QueueEnableHook```, ```MH_QueueDisableHook```, ```MH_ApplyQueued```. This is the preferred way of handling multiple hooks as every call to `MH_EnableHook` or `MH_DisableHook` suspends and resumes all threads.
-  * Made the functions ```MH_EnableHook``` and ```MH_DisableHook``` enable/disable all created hooks when the ```MH_ALL_HOOKS``` parameter is passed. This, too, is an efficient way of handling multiple hooks.
-  * If the target function is too small to be patched with a jump, MinHook tries to place the jump above the function. If that fails as well, the ```MH_CreateHook``` function returns ```MH_ERROR_UNSUPPORTED_FUNCTION```. This fixes an issue of hooking the LoadLibraryExW function on Windows 7 x64 ([reported by Obble](http://www.codeproject.com/Messages/4578613/Re-Bug-LoadLibraryExW-hook-fails-on-windows-2008-r.aspx)).
+MH_STATUS status = MH_Initialize();
+if (status == MH_OK)
+{
+    status = MH_CreateHook(target, detour, &original);
+    if (status == MH_OK)
+        status = MH_EnableHook(target);
+}
+```
 
-- **v1.1 - 26 Nov 2009**
-  * Changed the interface to create a hook and a trampoline function in one go to prevent the detour function from being called before the trampoline function is created. ([reported by xliqz](http://www.codeproject.com/Messages/3280374/Unsafe.aspx))
-  * Shortened the function names from ```MinHook_*``` to ```MH_*``` to make them handier.
+Если вы уже работали с MinHook, менять вызывающий код почти не придется. Основные отличия находятся внутри backend и требований к окружению.
 
-- **v1.0 - 22 Nov 2009**
-  * Initial release.
+## Зачем этот fork
 
-### Building MinHook - Using vcpkg
+Этот репозиторий нужен не как очередное зеркало upstream, а как отдельная ветка MinHook с syscall/native реализацией, где:
 
-You can download and install MinHook using the [vcpkg](https://github.com/Microsoft/vcpkg) dependency manager:
+- минимизируется зависимость от привычного Win32 пути;
+- контроль над низкоуровневыми операциями вынесен на `Nt*` слой;
+- поведение библиотеки привязано к конкретной x64-конфигурации Windows.
 
-    git clone https://github.com/microsoft/vcpkg
-    .\vcpkg\bootstrap-vcpkg.bat
-    .\vcpkg\vcpkg integrate install
-    .\vcpkg\vcpkg install minhook
+## Лицензия и авторство
 
-The MinHook port in vcpkg is kept up to date by Microsoft team members and community contributors. If the version is out of date, please [create an issue or pull request](https://github.com/Microsoft/vcpkg) on the vcpkg repository.
+Основа проекта — оригинальный MinHook авторства Tsuda Kageyu. Условия лицензии сохранены в [LICENSE.txt](LICENSE.txt), список авторов — в [AUTHORS.txt](AUTHORS.txt).

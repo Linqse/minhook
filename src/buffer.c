@@ -28,6 +28,7 @@
 
 #include <windows.h>
 #include "buffer.h"
+#include "nt_backend.h"
 
 // Size of each memory block. (= page size of VirtualAlloc)
 #define MEMORY_BLOCK_SIZE 0x1000
@@ -63,11 +64,27 @@ typedef struct _MEMORY_BLOCK
 
 // First element of the memory block list.
 static PMEMORY_BLOCK g_pMemoryBlocks;
+static ULONG_PTR g_minAppAddr;
+static ULONG_PTR g_maxAppAddr;
+static DWORD g_allocationGranularity;
 
 //-------------------------------------------------------------------------
-VOID InitializeBuffer(VOID)
+BOOL InitializeBuffer(VOID)
 {
-    // Nothing to do for now.
+    MH_SYSTEM_BASIC_INFORMATION sbi;
+    ULONG returnLength = 0;
+
+    if (!NT_SUCCESS(MhNtQuerySystemInformation(
+        SystemBasicInformation, &sbi, (ULONG)sizeof(sbi), &returnLength)))
+    {
+        return FALSE;
+    }
+
+    g_minAppAddr = sbi.MinimumUserModeAddress;
+    g_maxAppAddr = sbi.MaximumUserModeAddress;
+    g_allocationGranularity = sbi.AllocationGranularity;
+
+    return TRUE;
 }
 
 //-------------------------------------------------------------------------
@@ -79,7 +96,9 @@ VOID UninitializeBuffer(VOID)
     while (pBlock)
     {
         PMEMORY_BLOCK pNext = pBlock->pNext;
-        VirtualFree(pBlock, 0, MEM_RELEASE);
+        SIZE_T regionSize = 0;
+        PVOID pRegion = pBlock;
+        MhNtFreeVirtualMemory(MH_CURRENT_PROCESS, &pRegion, &regionSize, MEM_RELEASE);
         pBlock = pNext;
     }
 }
@@ -99,8 +118,17 @@ static LPVOID FindPrevFreeRegion(LPVOID pAddress, LPVOID pMinAddr, DWORD dwAlloc
     while (tryAddr >= (ULONG_PTR)pMinAddr)
     {
         MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((LPVOID)tryAddr, &mbi, sizeof(mbi)) == 0)
+        SIZE_T returned = 0;
+        if (!NT_SUCCESS(MhNtQueryVirtualMemory(
+            MH_CURRENT_PROCESS,
+            (LPVOID)tryAddr,
+            0,
+            &mbi,
+            sizeof(mbi),
+            &returned)))
+        {
             break;
+        }
 
         if (mbi.State == MEM_FREE)
             return (LPVOID)tryAddr;
@@ -130,8 +158,17 @@ static LPVOID FindNextFreeRegion(LPVOID pAddress, LPVOID pMaxAddr, DWORD dwAlloc
     while (tryAddr <= (ULONG_PTR)pMaxAddr)
     {
         MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((LPVOID)tryAddr, &mbi, sizeof(mbi)) == 0)
+        SIZE_T returned = 0;
+        if (!NT_SUCCESS(MhNtQueryVirtualMemory(
+            MH_CURRENT_PROCESS,
+            (LPVOID)tryAddr,
+            0,
+            &mbi,
+            sizeof(mbi),
+            &returned)))
+        {
             break;
+        }
 
         if (mbi.State == MEM_FREE)
             return (LPVOID)tryAddr;
@@ -150,15 +187,13 @@ static LPVOID FindNextFreeRegion(LPVOID pAddress, LPVOID pMaxAddr, DWORD dwAlloc
 //-------------------------------------------------------------------------
 static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
 {
-    PMEMORY_BLOCK pBlock;
+    PMEMORY_BLOCK pBlock = NULL;
 #if defined(_M_X64) || defined(__x86_64__)
     ULONG_PTR minAddr;
     ULONG_PTR maxAddr;
-
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    minAddr = (ULONG_PTR)si.lpMinimumApplicationAddress;
-    maxAddr = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    DWORD dwAllocationGranularity = g_allocationGranularity;
+    minAddr = g_minAppAddr;
+    maxAddr = g_maxAppAddr;
 
     // pOrigin ± 512MB
     if ((ULONG_PTR)pOrigin > MAX_MEMORY_RANGE && minAddr < (ULONG_PTR)pOrigin - MAX_MEMORY_RANGE)
@@ -190,14 +225,26 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
         LPVOID pAlloc = pOrigin;
         while ((ULONG_PTR)pAlloc >= minAddr)
         {
-            pAlloc = FindPrevFreeRegion(pAlloc, (LPVOID)minAddr, si.dwAllocationGranularity);
+            pAlloc = FindPrevFreeRegion(pAlloc, (LPVOID)minAddr, dwAllocationGranularity);
             if (pAlloc == NULL)
                 break;
 
-            pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-            if (pBlock != NULL)
-                break;
+            {
+                SIZE_T regionSize = MEMORY_BLOCK_SIZE;
+                PVOID pRegion = pAlloc;
+                NTSTATUS status = MhNtAllocateVirtualMemory(
+                    MH_CURRENT_PROCESS,
+                    &pRegion,
+                    0,
+                    &regionSize,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE);
+                if (NT_SUCCESS(status))
+                {
+                    pBlock = (PMEMORY_BLOCK)pRegion;
+                    break;
+                }
+            }
         }
     }
 
@@ -207,20 +254,44 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
         LPVOID pAlloc = pOrigin;
         while ((ULONG_PTR)pAlloc <= maxAddr)
         {
-            pAlloc = FindNextFreeRegion(pAlloc, (LPVOID)maxAddr, si.dwAllocationGranularity);
+            pAlloc = FindNextFreeRegion(pAlloc, (LPVOID)maxAddr, dwAllocationGranularity);
             if (pAlloc == NULL)
                 break;
 
-            pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-            if (pBlock != NULL)
-                break;
+            {
+                SIZE_T regionSize = MEMORY_BLOCK_SIZE;
+                PVOID pRegion = pAlloc;
+                NTSTATUS status = MhNtAllocateVirtualMemory(
+                    MH_CURRENT_PROCESS,
+                    &pRegion,
+                    0,
+                    &regionSize,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE);
+                if (NT_SUCCESS(status))
+                {
+                    pBlock = (PMEMORY_BLOCK)pRegion;
+                    break;
+                }
+            }
         }
     }
 #else
     // In x86 mode, a memory block can be placed anywhere.
-    pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-        NULL, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    {
+        SIZE_T regionSize = MEMORY_BLOCK_SIZE;
+        PVOID pRegion = NULL;
+        if (NT_SUCCESS(MhNtAllocateVirtualMemory(
+            MH_CURRENT_PROCESS,
+            &pRegion,
+            0,
+            &regionSize,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE)))
+        {
+            pBlock = (PMEMORY_BLOCK)pRegion;
+        }
+    }
 #endif
 
     if (pBlock != NULL)
@@ -291,7 +362,11 @@ VOID FreeBuffer(LPVOID pBuffer)
                 else
                     g_pMemoryBlocks = pBlock->pNext;
 
-                VirtualFree(pBlock, 0, MEM_RELEASE);
+                {
+                    SIZE_T regionSize = 0;
+                    PVOID pRegion = pBlock;
+                    MhNtFreeVirtualMemory(MH_CURRENT_PROCESS, &pRegion, &regionSize, MEM_RELEASE);
+                }
             }
 
             break;
@@ -306,7 +381,18 @@ VOID FreeBuffer(LPVOID pBuffer)
 BOOL IsExecutableAddress(LPVOID pAddress)
 {
     MEMORY_BASIC_INFORMATION mi;
-    VirtualQuery(pAddress, &mi, sizeof(mi));
+    SIZE_T returned = 0;
+
+    if (!NT_SUCCESS(MhNtQueryVirtualMemory(
+        MH_CURRENT_PROCESS,
+        pAddress,
+        0,
+        &mi,
+        sizeof(mi),
+        &returned)))
+    {
+        return FALSE;
+    }
 
     return (mi.State == MEM_COMMIT && (mi.Protect & PAGE_EXECUTE_FLAGS));
 }
